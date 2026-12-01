@@ -116,3 +116,49 @@ class ReturnView(BaseModel):
     required_count: int
     returned_at: str
     replayed: bool = Field(description="True 表示同一认领重报，返回的是原交还记录")
+
+
+# ---------- 报失与提醒 ----------
+
+class ReportIn(BaseModel):
+    """旅客不知道失物号时的报失登记：两类特征，均需与公告类别、值相符。"""
+
+    claimant: str = Field(..., min_length=1, examples=["张三"])
+    contact: Optional[str] = Field(None, examples=["13800000000"])
+    features: List[FeatureIn] = Field(
+        ..., min_length=2, max_length=2,
+        description="恰好两类特征，类别必须不同",
+    )
+
+
+class ReportFeatureView(BaseModel):
+    category: str
+    value: str
+
+
+class AlertView(BaseModel):
+    alert_no: str = Field(description="提醒号，用于逐条确认已读")
+    item_id: int = Field(description="失物号")
+    created_at: str
+    read_at: Optional[str] = Field(None, description="None 表示未读")
+    public_features: List[PublicFeatureView] = Field(
+        description="该失物当前公开的特征（实时取自公告）"
+    )
+
+
+class ReportView(BaseModel):
+    report_no: str = Field(description="报失号，凭此查看提醒")
+    claimant: str
+    contact: Optional[str]
+    created_at: str
+    features: List[ReportFeatureView]
+    unread_alerts: int
+    alerts: List[AlertView]
+
+
+class AlertReadView(BaseModel):
+    report_no: str
+    alert_no: str
+    item_id: int
+    read_at: str
+    already_read: bool = Field(description="True 表示该提醒此前已确认过")

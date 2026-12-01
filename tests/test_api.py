@@ -293,3 +293,280 @@ def test_404s(client):
     assert c.post("/returns", json={"claim_id": 999}).status_code == 404
     assert c.post("/claims/999/features",
                   json={"features": [{"category": "a", "value": "b"}]}).status_code == 404
+
+
+# ---------- 报失与提醒（旅客不知失物号） ----------
+
+def _publish(c, item_id, category, value):
+    r = c.post(f"/items/{item_id}/publish",
+               json={"category": category, "value": value})
+    assert r.status_code == 200, r.text
+    return r
+
+
+def _unpublish(c, item_id, category, value):
+    r = c.post(f"/items/{item_id}/unpublish",
+               json={"category": category, "value": value})
+    assert r.status_code == 200, r.text
+    return r
+
+
+def _report(c, features, claimant="张三"):
+    r = c.post("/reports", json={"claimant": claimant, "contact": "138",
+                                 "features": features})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def test_report_needs_both_public_features(client):
+    """只有当前公告同时含报失单两类特征（值都相符）才发提醒。"""
+    c, _ = client
+    item_id = _register(c)  # color/brand/card/scratch
+    _publish(c, item_id, "color", "black")
+
+    # 只公开了一类 → 报两类也不发提醒
+    rep = _report(c, [
+        {"category": "color", "value": "black"},
+        {"category": "brand", "value": "decathlon"},
+    ])
+    assert rep["report_no"].startswith("R")
+    assert rep["alerts"] == [] and rep["unread_alerts"] == 0
+
+    # 公开第二类，且值相符 → 新查询立即出现一条提醒
+    _publish(c, item_id, "brand", "decathlon")
+    rep = c.get(f"/reports/{rep['report_no']}").json()
+    assert len(rep["alerts"]) == 1
+    alert = rep["alerts"][0]
+    assert alert["alert_no"].startswith("A")
+    assert alert["item_id"] == item_id
+    assert alert["read_at"] is None
+    assert alert["public_features"] == [
+        {"category": "brand", "value": "decathlon"},
+        {"category": "color", "value": "black"},
+    ]
+    assert rep["unread_alerts"] == 1
+
+
+def test_report_requires_exactly_two_distinct_categories(client):
+    c, _ = client
+    r = c.post("/reports", json={"claimant": "张三", "features": [
+        {"category": "color", "value": "black"},
+    ]})
+    assert r.status_code == 422
+    r = c.post("/reports", json={"claimant": "张三", "features": [
+        {"category": "color", "value": "black"},
+        {"category": "color", "value": "red"},
+    ]})
+    assert r.status_code == 422
+
+
+def test_report_value_must_match_both(client):
+    """值不符的线索不能凑数：两类都必须值相符。"""
+    c, _ = client
+    item_id = _register(c)
+    _publish(c, item_id, "color", "black")
+    _publish(c, item_id, "brand", "decathlon")
+    rep = _report(c, [
+        {"category": "color", "value": "white"},     # 值不符
+        {"category": "brand", "value": "decathlon"},
+    ])
+    assert rep["alerts"] == []
+
+
+def test_unpublish_clears_and_republish_issues_new_alert(client):
+    """任一匹配线索撤下 → 提醒消失；重新公布 → 新提醒号（可能的已读记录不复活）。"""
+    c, _ = client
+    item_id = _register(c)
+    _publish(c, item_id, "color", "black")
+    _publish(c, item_id, "brand", "decathlon")
+    rep = _report(c, [
+        {"category": "color", "value": "black"},
+        {"category": "brand", "value": "decathlon"},
+    ])
+    alert_no = rep["alerts"][0]["alert_no"]
+
+    # 已读
+    r = c.post(f"/reports/{rep['report_no']}/alerts/{alert_no}/read")
+    assert r.status_code == 200 and r.json()["already_read"] is False
+    assert c.get(f"/reports/{rep['report_no']}").json()["alerts"] == []
+
+    # 撤下多条线索中的一条 → 提醒消失
+    _unpublish(c, item_id, "brand", "decathlon")
+    assert c.get(f"/reports/{rep['report_no']}").json()["alerts"] == []
+
+    # 重新公布 → 新提醒号
+    _publish(c, item_id, "brand", "decathlon")
+    rep2 = c.get(f"/reports/{rep['report_no']}").json()
+    assert len(rep2["alerts"]) == 1
+    new_no = rep2["alerts"][0]["alert_no"]
+    assert new_no != alert_no
+    assert rep2["alerts"][0]["read_at"] is None
+
+
+def test_unpublish_other_irrelevant_feature_keeps_alert(client):
+    """撤下/公布与报失两类无关的线索，不另发提醒、不改变提醒号。"""
+    c, _ = client
+    item_id = _register(c)
+    _publish(c, item_id, "color", "black")
+    _publish(c, item_id, "brand", "decathlon")
+    rep = _report(c, [
+        {"category": "color", "value": "black"},
+        {"category": "brand", "value": "decathlon"},
+    ])
+    alert_no = rep["alerts"][0]["alert_no"]
+
+    # 公开/撤下无关线索
+    _publish(c, item_id, "card", "library-7788")
+    _unpublish(c, item_id, "card", "library-7788")
+    rep2 = c.get(f"/reports/{rep['report_no']}").json()
+    assert [a["alert_no"] for a in rep2["alerts"]] == [alert_no]
+
+
+def test_late_read_on_cleared_alert_rejected_new_alert_kept(client):
+    """迟到的已读：失效提醒确认被退回；新提醒保留不受影响。"""
+    c, _ = client
+    item_id = _register(c)
+    _publish(c, item_id, "color", "black")
+    _publish(c, item_id, "brand", "decathlon")
+    rep = _report(c, [
+        {"category": "color", "value": "black"},
+        {"category": "brand", "value": "decathlon"},
+    ])
+    old_no = rep["alerts"][0]["alert_no"]
+
+    _unpublish(c, item_id, "color", "black")   # 老提醒失效
+    _publish(c, item_id, "color", "black")     # 新提醒
+    new_rep = c.get(f"/reports/{rep['report_no']}").json()
+    new_no = next(a["alert_no"] for a in new_rep["alerts"])
+    assert new_no != old_no
+
+    # 迟到的已读请求：409 退回，且新提醒仍在、仍未读
+    r = c.post(f"/reports/{rep['report_no']}/alerts/{old_no}/read")
+    assert r.status_code == 409
+    rep3 = c.get(f"/reports/{rep['report_no']}").json()
+    assert [a["alert_no"] for a in rep3["alerts"]] == [new_no]
+    assert rep3["alerts"][0]["read_at"] is None
+
+    # 确认新提醒成功
+    r = c.post(f"/reports/{rep['report_no']}/alerts/{new_no}/read")
+    assert r.status_code == 200
+
+
+def test_alert_read_idempotent(client):
+    c, _ = client
+    item_id = _register(c)
+    _publish(c, item_id, "color", "black")
+    _publish(c, item_id, "brand", "decathlon")
+    rep = _report(c, [
+        {"category": "color", "value": "black"},
+        {"category": "brand", "value": "decathlon"},
+    ])
+    alert_no = rep["alerts"][0]["alert_no"]
+    r1 = c.post(f"/reports/{rep['report_no']}/alerts/{alert_no}/read").json()
+    r2 = c.post(f"/reports/{rep['report_no']}/alerts/{alert_no}/read").json()
+    assert r1["already_read"] is False and r2["already_read"] is True
+    assert r1["read_at"] == r2["read_at"]
+    assert r2["item_id"] == item_id
+
+
+def test_report_created_after_match_alerts_immediately(client):
+    """两类已同时在公告中时，登记报失即刻得到提醒。"""
+    c, _ = client
+    item_id = _register(c)
+    _publish(c, item_id, "color", "black")
+    _publish(c, item_id, "brand", "decathlon")
+    rep = _report(c, [
+        {"category": "color", "value": "black"},
+        {"category": "brand", "value": "decathlon"},
+    ])
+    assert len(rep["alerts"]) == 1
+    assert rep["alerts"][0]["item_id"] == item_id
+    assert rep["unread_alerts"] == 1
+
+
+def test_read_nonexistent_or_wrong_report_404(client):
+    c, _ = client
+    assert c.post("/reports/R999999/alerts/A000001/read").status_code == 404
+    rep = _report(c, [
+        {"category": "brand", "value": "decathlon"},
+        {"category": "card", "value": "library-7788"},
+    ])
+    # 提醒号不存在于该报失单
+    assert c.post(f"/reports/{rep['report_no']}/alerts/A000999/read").status_code == 404
+
+
+def test_multiple_items_matching_report_each_get_alert(client):
+    """多件失物同时命中同一份报失单：各自一条提醒。"""
+    c, _ = client
+    a = _register(c)
+    b = client[0].post("/items", json={
+        "description": "黑色钱包",
+        "features": [
+            {"category": "brand", "value": "decathlon"},
+            {"category": "card", "value": "library-7788"},
+        ],
+    }).json()["id"]
+    for it in (a, b):
+        _publish(c, it, "brand", "decathlon")
+        _publish(c, it, "card", "library-7788")
+    rep = _report(c, [
+        {"category": "brand", "value": "decathlon"},
+        {"category": "card", "value": "library-7788"},
+    ])
+    assert {x["item_id"] for x in rep["alerts"]} == {a, b}
+    assert len({x["alert_no"] for x in rep["alerts"]}) == 2
+
+
+def test_returned_item_disappears_from_announcement_and_alerts(client):
+    """交还办完后，公告与新查询立即不再列出该失物，相关提醒失效。"""
+    c, _ = client
+    item_id = _register(c)
+    _publish(c, item_id, "color", "black")
+    _publish(c, item_id, "brand", "decathlon")
+    rep = _report(c, [
+        {"category": "color", "value": "black"},
+        {"category": "brand", "value": "decathlon"},
+    ])
+    alert_no = rep["alerts"][0]["alert_no"]
+
+    claim_id = _claim(c, item_id, [
+        {"category": "card", "value": "library-7788"},
+        {"category": "scratch", "value": "left-strap"},
+    ])
+    r = c.post("/returns", json={"claim_id": claim_id})
+    assert r.status_code == 200
+
+    assert all(a["id"] != item_id for a in c.get("/announcements").json())
+    assert c.get(f"/reports/{rep['report_no']}").json()["alerts"] == []
+    r = c.post(f"/reports/{rep['report_no']}/alerts/{alert_no}/read")
+    assert r.status_code == 409
+
+
+def test_report_data_survives_restart(client, tmp_path, monkeypatch):
+    c, db_file = client
+    item_id = _register(c)
+    _publish(c, item_id, "color", "black")
+    _publish(c, item_id, "brand", "decathlon")
+    rep = _report(c, [
+        {"category": "color", "value": "black"},
+        {"category": "brand", "value": "decathlon"},
+    ])
+    alert_no = rep["alerts"][0]["alert_no"]
+    c.post(f"/reports/{rep['report_no']}/alerts/{alert_no}/read")
+
+    import importlib
+    from app import db as db_mod
+    from app import main as main_mod
+    monkeypatch.setenv("LOST_AND_FOUND_DB", str(db_file))
+    importlib.reload(db_mod)
+    importlib.reload(main_mod)
+    main_mod.db = db_mod
+    from fastapi.testclient import TestClient
+    with TestClient(main_mod.app) as c2:
+        rep2 = c2.get(f"/reports/{rep['report_no']}").json()
+        assert rep2["report_no"] == rep["report_no"]
+        assert rep2["alerts"] == []          # 已读提醒不会重新冒出
+        assert rep2["unread_alerts"] == 0
+        # 再确认同一提醒仍幂等
+        r = c2.post(f"/reports/{rep['report_no']}/alerts/{alert_no}/read")
+        assert r.status_code == 200 and r.json()["already_read"] is True
