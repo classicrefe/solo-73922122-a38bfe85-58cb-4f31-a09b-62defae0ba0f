@@ -1,0 +1,21 @@
+services:
+  lost-and-found:
+    build: .
+    image: lost-and-found:latest
+    container_name: lost-and-found
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据文件落在挂载卷中，容器重启/重建后继续办理
+      LOST_AND_FOUND_DB: /data/lostandfound.db
+    volumes:
+      - lost_found_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  lost_found_data:
